@@ -12,7 +12,7 @@ from aiohttp import ClientSession
 from aiohue.errors import AiohueException, raise_from_error
 
 
-# The final protocol attempt either returns a key or raises an exception.
+# HTTPS failures are retried over HTTP; failures on the final attempt propagate.
 async def create_app_key(  # pylint: disable=inconsistent-return-statements
     host: str, device_type: str, websession: ClientSession | None = None
 ) -> str:
