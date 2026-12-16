@@ -12,7 +12,8 @@ from aiohttp import ClientSession
 from aiohue.errors import AiohueException, raise_from_error
 
 
-async def create_app_key(
+# The final protocol attempt either returns a key or raises an exception.
+async def create_app_key(  # pylint: disable=inconsistent-return-statements
     host: str, device_type: str, websession: ClientSession | None = None
 ) -> str:
     """
