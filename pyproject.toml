@@ -20,6 +20,9 @@ dependencies = [
   "aiohttp",
   "asyncio-throttle",
   "awesomeversion",
+  "httpx[http2]",
+  "multidict",
+  "yarl",
 ]
 description = "Python module to talk to Philips Hue."
 license = {text = "Apache-2.0"}
