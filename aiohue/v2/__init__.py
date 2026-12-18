@@ -3,14 +3,16 @@
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Generator
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import TracebackType
 from typing import Any, Self
 from uuid import uuid4
 
 import aiohttp
-from aiohttp import ClientResponse
+import httpx
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 from aiohue.errors import BridgeBusy, Unauthorized, raise_from_error
 
@@ -30,17 +32,63 @@ from .controllers.speakers import SpeakersController
 
 # how many times do we retry on a 503 or 429 (bridge overload/rate limit)
 MAX_RETRIES = 25
-# how long (in seconds) an idle connection to the bridge stays in the pool.
-# aiohttp closes idle connections after 15 seconds by default; keeping them
-# longer than the event stream's keepalive interval lets the keepalive request
-# keep a connection open, so a request after a pause needs no new TLS handshake.
+REQUEST_TIMEOUT = 300
+# Keep the HTTP/1.1 fallback's command connection warm between heartbeats.
 IDLE_CONNECTION_TIMEOUT = KEEPALIVE_INTERVAL + 30
+
+
+def _response_error(
+    response: httpx.Response, *, content_type: str | None = None
+) -> aiohttp.ClientResponseError:
+    """Preserve the response exceptions callers use to handle bridge failures."""
+    request = response.request
+    info = aiohttp.RequestInfo(
+        URL(str(request.url)),
+        request.method,
+        CIMultiDictProxy(CIMultiDict(request.headers.multi_items())),
+    )
+    error = aiohttp.ClientResponseError
+    message = response.reason_phrase
+    if content_type is not None:
+        error = aiohttp.ContentTypeError
+        message = f"Attempt to decode JSON with unexpected mimetype: {content_type}"
+    return error(
+        info,
+        (),
+        status=response.status_code,
+        message=message,
+        headers=CIMultiDictProxy(CIMultiDict(response.headers.multi_items())),
+    )
+
+
+def _response_data(response: httpx.Response) -> dict | list[dict]:
+    """Prefer a CLIP error description over a generic HTTP error."""
+    content_type = (
+        response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    )
+    if response.is_success and not (
+        content_type == "application/json"
+        or (content_type.startswith("application/") and content_type.endswith("+json"))
+    ):
+        raise _response_error(response, content_type=content_type)
+
+    try:
+        result = response.json()
+    except ValueError as err:
+        if response.is_success:
+            raise
+        raise _response_error(response) from err
+
+    if isinstance(result, dict) and (errors := result.get("errors")):
+        raise_from_error(errors[0])
+    if not response.is_success:
+        raise _response_error(response)
+    data: dict | list[dict] = result["data"]
+    return data
 
 
 class HueBridgeV2:
     """Control a Philips Hue bridge with V2 API."""
-
-    _websession: aiohttp.ClientSession | None = None
 
     def __init__(
         self,
@@ -56,6 +104,7 @@ class HueBridgeV2:
         """
         self._host = host
         self._app_key = app_key
+        self._client: httpx.AsyncClient | None = None
         self.logger = logging.getLogger(f"{__package__}[{host}]")
         self._events = EventStream(self)
         # all resource controllers
@@ -66,12 +115,13 @@ class HueBridgeV2:
         self._groups = GroupsController(self)
         self._sensors = SensorsController(self)
         self._speakers = SpeakersController(self)
-        self._disconnect_timestamp = 0
+        self._disconnect_timestamp = 0.0
 
     @property
     def bridge_id(self) -> str | None:
         """Return the ID of the bridge we're currently connected to."""
-        return self._config.bridge_id
+        bridge_id: str = self._config.bridge_id
+        return bridge_id
 
     @property
     def host(self) -> str:
@@ -120,21 +170,22 @@ class HueBridgeV2:
 
     async def initialize(self) -> None:
         """Initialize the connection to the bridge and fetch all data."""
-        # Initialize all HUE resource controllers
-        # fetch complete full state once and distribute to controllers
-        await self.fetch_full_state()
-        # start event listener
-        await self._events.initialize()
-        # subscribe to reconnect event
-        self._events.subscribe(
-            self._handle_connect_event, (EventType.RECONNECTED, EventType.DISCONNECTED)
-        )
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(self.close)
+            await self.fetch_full_state()
+            await self._events.initialize()
+            self._events.subscribe(
+                self._handle_connect_event,
+                (EventType.RECONNECTED, EventType.DISCONNECTED),
+            )
+            cleanup.pop_all()
 
     async def close(self) -> None:
         """Close connection and cleanup."""
         await self.events.stop()
-        if self._websession:
-            await self._websession.close()
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
         self.logger.info("Connection to bridge closed.")
 
     def subscribe(
@@ -157,19 +208,30 @@ class HueBridgeV2:
             self.speakers.subscribe(callback),
         ]
 
-        def unsubscribe():
+        def unsubscribe() -> None:
             for unsub in unsubscribes:
                 unsub()
 
         return unsubscribe
 
-    async def request(self, method: str, path: str, **kwargs) -> dict | list[dict]:
+    async def request(self, method: str, path: str, **kwargs: Any) -> dict | list[dict]:
         """Make request on the api and return response data."""
-        # The bridge will deny more than 3 requests at the same time with a 429 error.
-        # We guard ourselves from hitting this error by limiting the TCP Connector for aiohttp
-        # but other apps/services are hitting the Hue bridge too so we still
-        # might hit the rate limit/overload at some point
-        # so we have some retry logic if this happens.
+        # A socket read timeout can be reset by traffic on other HTTP/2 streams.
+        # Preserve aiohttp's per-request deadline independently of socket activity.
+        timeout = kwargs.get("timeout", REQUEST_TIMEOUT)
+        if isinstance(timeout, aiohttp.ClientTimeout):
+            kwargs["timeout"] = httpx.Timeout(
+                None,
+                connect=timeout.sock_connect or timeout.connect,
+                pool=timeout.connect,
+                read=timeout.sock_read,
+            )
+            timeout = timeout.total
+        elif isinstance(timeout, httpx.Timeout):
+            timeout = None
+        elif "timeout" in kwargs:
+            kwargs["timeout"] = None
+
         retries = 0
 
         while retries < MAX_RETRIES:
@@ -183,30 +245,26 @@ class HueBridgeV2:
                 )
                 await asyncio.sleep(retry_wait)
 
-            async with self.create_request(method, path, **kwargs) as resp:
-                # 503 means the service is temporarily unavailable, back off a bit.
-                if resp.status == 503:
-                    continue
-                # 429 means the bridge is rate limiting/overloaded, we should back off a bit.
-                if resp.status == 429:
-                    continue
-                if resp.status == 403:
-                    raise Unauthorized
-                if resp.status >= 400:
-                    # The bridge returns a CLIP error payload holding a human
-                    # readable description alongside error statuses, so read it
-                    # before raising for status, otherwise the caller only sees
-                    # a bare "400, message='Bad Request'". A body we cannot
-                    # parse just falls through to raise_for_status below.
-                    with suppress(aiohttp.ContentTypeError, ValueError):
-                        if errors := (await resp.json()).get("errors"):
-                            raise_from_error(errors[0])
-                    # raise on all other error status codes
-                    resp.raise_for_status()
-                result = await resp.json()
-                if result.get("errors"):
-                    raise_from_error(result["errors"][0])
-                return result["data"]
+            try:
+                async with (
+                    asyncio.timeout(timeout or None),
+                    self.create_request(method, path, **kwargs) as resp,
+                ):
+                    await resp.aread()
+            except httpx.TimeoutException as err:
+                raise aiohttp.ServerTimeoutError(str(err)) from err
+            except httpx.RemoteProtocolError as err:
+                raise aiohttp.ServerDisconnectedError(str(err)) from err
+            except httpx.NetworkError as err:
+                raise aiohttp.ClientOSError(str(err)) from err
+            except httpx.RequestError as err:
+                raise aiohttp.ClientError(str(err)) from err
+
+            if resp.status_code in (429, 503):
+                continue
+            if resp.status_code == 403:
+                raise Unauthorized
+            return _response_data(resp)
 
         raise BridgeBusy(
             f"{retries} requests to the bridge failed, "
@@ -215,30 +273,25 @@ class HueBridgeV2:
 
     @asynccontextmanager
     async def create_request(
-        self, method: str, path: str, **kwargs
-    ) -> Generator[ClientResponse, None, None]:
-        """
-        Make a request to any path with V2 request method (auth in header).
-
-        Returns a generator with aiohttp ClientResponse.
-        """
-        if self._websession is None:
-            connector = aiohttp.TCPConnector(
-                limit_per_host=3,
-                keepalive_timeout=IDLE_CONNECTION_TIMEOUT,
+        self, method: str, path: str, **kwargs: Any
+    ) -> AsyncGenerator[httpx.Response, None]:
+        """Stream an authenticated HTTPX response from the V2 bridge."""
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                http2=True,
+                verify=False,  # noqa: S501 - local Hue certificates aren't publicly trusted
+                trust_env=False,
+                timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=30),
+                # Limit sockets on HTTP/1.1, not concurrent HTTP/2 streams.
+                limits=httpx.Limits(
+                    max_connections=3, keepalive_expiry=IDLE_CONNECTION_TIMEOUT
+                ),
             )
-            self._websession = aiohttp.ClientSession(connector=connector)
 
         url = f"https://{self._host}/{path}"
-
-        kwargs["ssl"] = False
-
-        if "headers" not in kwargs:
-            kwargs["headers"] = {}
-
-        kwargs["headers"]["hue-application-key"] = self._app_key
-
-        async with self._websession.request(method, url, **kwargs) as res:
+        headers = httpx.Headers(kwargs.pop("headers", None))
+        headers["hue-application-key"] = self._app_key
+        async with self._client.stream(method, url, headers=headers, **kwargs) as res:
             yield res
 
     async def __aenter__(self) -> Self:
@@ -248,15 +301,12 @@ class HueBridgeV2:
 
     async def __aexit__(
         self,
-        exc_type: type[BaseException],
-        exc_val: BaseException,
-        exc_tb: TracebackType,
-    ) -> bool | None:
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         """Exit context manager."""
         await self.close()
-        if exc_val:
-            raise exc_val
-        return exc_type
 
     async def _handle_connect_event(
         self,
@@ -292,7 +342,7 @@ class HueBridgeV2:
         result = {}
         subst_ids = {}
 
-        def _replace_id(item: dict):
+        def _replace_id(item: dict) -> None:
             """Replace ID with a random one for privacy reasons."""
             id_key = "id" if "id" in item else "rid"
             org_item_id = item[id_key]
@@ -309,10 +359,9 @@ class HueBridgeV2:
 
         # add last event messages to result
         last_events = []
-        for item in self._events.last_events:
+        for event in self._events.last_events:
+            item = dict(event)
             if "id" in item or "rid" in item:
-                # copy the object so we're not modifying the original
-                item = {**item}  # noqa: PLW2901
                 _replace_id(item)
             last_events.append(item)
         result["events"] = last_events
