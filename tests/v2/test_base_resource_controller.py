@@ -110,3 +110,28 @@ async def test_handle_event():
     await controller._handle_event(EventType.RESOURCE_UPDATED, evt_data)
 
     callback.assert_not_called()
+
+
+async def test_reconnect_removes_deleted_resources():
+    """Test resources missing from the full state after a reconnect are removed."""
+    bridge = HueBridgeV2("127.0.0.1", "fake")
+    controller = MockController(bridge)
+    kept_id = str(uuid4())
+    deleted_id = str(uuid4())
+    await controller.initialize(
+        [
+            {"id": kept_id, "type": ResourceTypes.UNKNOWN.value},
+            {"id": deleted_id, "type": ResourceTypes.UNKNOWN.value},
+        ]
+    )
+    callback = Mock(return_value=None)
+    controller.subscribe(callback, event_filter=EventType.RESOURCE_DELETED)
+
+    # Initializing an initialized controller is how the full state is resynced.
+    await controller.initialize([{"id": kept_id, "type": ResourceTypes.UNKNOWN.value}])
+
+    assert kept_id in controller
+    assert deleted_id not in controller
+    callback.assert_called_once_with(
+        EventType.RESOURCE_DELETED, MockData(id=deleted_id)
+    )

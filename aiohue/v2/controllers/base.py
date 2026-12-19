@@ -295,10 +295,7 @@ class BaseResourcesController(Generic[CLIPResource]):
         # work out item deletions
         deleted_ids = {x for x in prev_ids if x not in cur_ids}
         for resource_id in deleted_ids:
-            self._handle_event(
-                EventType.RESOURCE_DELETED,
-                {"rtype": self.item_type, "rid": resource_id},
-            )
+            await self._handle_event(EventType.RESOURCE_DELETED, {"id": resource_id})
 
 
 class GroupedControllerBase(Generic[CLIPResource]):
