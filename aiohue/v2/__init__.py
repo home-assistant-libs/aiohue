@@ -66,7 +66,7 @@ class HueBridgeV2:
         self._groups = GroupsController(self)
         self._sensors = SensorsController(self)
         self._speakers = SpeakersController(self)
-        self._disconnect_timestamp: float | None = None
+        self._disconnect_timestamp = 0
 
     @property
     def bridge_id(self) -> str | None:
@@ -266,19 +266,12 @@ class HueBridgeV2:
         """Handle (disconnect) event from the EventStream."""
         # pylint: disable=unused-argument
         if event_type == EventType.DISCONNECTED:
-            # The EventStream emits a disconnect event for every failed reconnect
-            # attempt, so keep the first one to measure the whole outage.
-            if self._disconnect_timestamp is None:
-                self._disconnect_timestamp = time.time()
-        elif event_type == EventType.RECONNECTED:
-            disconnect_timestamp = self._disconnect_timestamp
-            self._disconnect_timestamp = None
+            # If we receive a disconnect event, we store the timestamp
+            self._disconnect_timestamp = time.time()
+        elif event_type == EventType.RECONNECTED:  # noqa: SIM102
             # if the time between the disconnect and reconnect is more than 1 minute,
             # we fetch the full state.
-            if (
-                disconnect_timestamp is not None
-                and time.time() - disconnect_timestamp > 60
-            ):
+            if (time.time() - self._disconnect_timestamp) > 60:
                 await self.fetch_full_state()
 
     async def fetch_full_state(self) -> None:

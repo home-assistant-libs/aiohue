@@ -219,7 +219,9 @@ class EventStream:
                 raise err
 
             # if we reach this point, the connection was lost
-            self.emit(EventType.DISCONNECTED)
+            # (a failed reconnect attempt is not a new disconnect)
+            if self._status == EventStreamStatus.CONNECTED:
+                self.emit(EventType.DISCONNECTED)
 
             reconnect_wait = min(2 * connect_attempts, 600)
             self._logger.debug(
