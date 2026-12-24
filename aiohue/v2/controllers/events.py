@@ -2,19 +2,18 @@
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from enum import Enum
 from inspect import iscoroutinefunction
 import json
 import random
 import string
-from typing import TYPE_CHECKING, NoReturn, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
-from aiohttp import ClientTimeout
-from aiohttp.client_exceptions import ClientError
+from aiohttp import ClientError
+import httpx
 
 from aiohue.errors import AiohueException, InvalidAPIVersion, InvalidEvent, Unauthorized
-from aiohue.util import NoneType
 from aiohue.v2.models.geofence_client import GeofenceClientPost, GeofenceClientPut
 from aiohue.v2.models.resource import ResourceTypes
 
@@ -60,11 +59,11 @@ class EventType(Enum):
     RECONNECTED = "reconnected"
 
 
-EventCallBackType = Callable[[EventType, dict | None], None]
+EventCallBackType = Callable[[EventType, dict | None], Coroutine[Any, Any, None] | None]
 EventSubscriptionType = tuple[
     EventCallBackType,
-    "tuple[EventType] | None",
-    "tuple[ResourceTypes] | None",
+    tuple[EventType, ...] | None,
+    tuple[ResourceTypes, ...] | None,
 ]
 
 
@@ -74,14 +73,13 @@ class EventStream:
     def __init__(self, bridge: "HueBridgeV2") -> None:
         """Initialize instance."""
         self._bridge = bridge
-        self._listeners = set()
-        self._event_queue = asyncio.Queue()
+        self._event_queue: asyncio.Queue[HueEvent] = asyncio.Queue()
         self._last_event_id = ""
         self._status = EventStreamStatus.DISCONNECTED
-        self._bg_tasks: list[asyncio.Task] = []
+        self._bg_tasks: list[asyncio.Task[None]] = []
         self._subscribers: list[EventSubscriptionType] = []
         self._logger = bridge.logger.getChild("events")
-        self._event_history = deque(maxlen=25)
+        self._event_history: deque[HueEvent] = deque(maxlen=25)
 
     @property
     def connected(self) -> bool:
@@ -89,13 +87,13 @@ class EventStream:
         return self._status == EventStreamStatus.CONNECTED
 
     @property
-    def status(self) -> bool:
+    def status(self) -> EventStreamStatus:
         """Return connection status."""
         return self._status
 
     @property
-    def last_events(self) -> list[dict]:
-        """Return a list with the previous X messages."""
+    def last_events(self) -> deque[HueEvent]:
+        """Return the recent event history."""
         return self._event_history
 
     async def initialize(self) -> None:
@@ -108,19 +106,27 @@ class EventStream:
         assert len(self._bg_tasks) == 0
         self._bg_tasks.append(asyncio.create_task(self.__event_reader()))
         self._bg_tasks.append(asyncio.create_task(self.__event_processor()))
-        self._bg_tasks.append(asyncio.create_task(self.__keepalive_workaround()))
+        for task in self._bg_tasks:
+            task.add_done_callback(self.__task_done)
+
+    def __task_done(self, task: asyncio.Task[None]) -> None:
+        """Report terminal failures as soon as a background task exits."""
+        if not task.cancelled() and (error := task.exception()) is not None:
+            self._logger.error("EventStream task failed", exc_info=error)
 
     async def stop(self) -> None:
         """Stop listening for events."""
+        self._status = EventStreamStatus.DISCONNECTED
         for task in self._bg_tasks:
             task.cancel()
-        self._bg_tasks = []
+        await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        self._bg_tasks.clear()
 
     def subscribe(
         self,
         callback: EventCallBackType,
-        event_filter: EventType | tuple[EventType] | None = None,
-        resource_filter: ResourceTypes | tuple[ResourceTypes] | None = None,
+        event_filter: EventType | tuple[EventType, ...] | None = None,
+        resource_filter: ResourceTypes | tuple[ResourceTypes, ...] | None = None,
     ) -> Callable:
         """
         Subscribe to events emitted by the Hue bridge for resources.
@@ -133,13 +139,13 @@ class EventStream:
         Returns:
             function to unsubscribe.
         """
-        if not isinstance(event_filter, NoneType | tuple):
+        if event_filter is not None and not isinstance(event_filter, tuple):
             event_filter = (event_filter,)
-        if not isinstance(resource_filter, NoneType | tuple):
+        if resource_filter is not None and not isinstance(resource_filter, tuple):
             resource_filter = (resource_filter,)
         subscription = (callback, event_filter, resource_filter)
 
-        def unsubscribe():
+        def unsubscribe() -> None:
             self._subscribers.remove(subscription)
 
         self._subscribers.append(subscription)
@@ -172,26 +178,24 @@ class EventStream:
         """
         self._status = EventStreamStatus.CONNECTING
         connect_attempts = 0
-        headers = {
-            "Accept": "text/event-stream",
-            "Cache-Control": "no-cache",
-            "Connection": "close",
-        }
 
         while True:
             connect_attempts += 1
+            headers = {"Accept": "text/event-stream", "Cache-Control": "no-cache"}
             if self._last_event_id:
                 headers["last-event-id"] = self._last_event_id
-            # Messages come in line by line, according to EventStream/SSE specs
-            # we iterate over the incoming lines in the streamreader.
             try:
                 async with self._bridge.create_request(
                     "get",
                     "eventstream/clip/v2",
-                    timeout=ClientTimeout(total=0, sock_read=CONNECTION_TIMEOUT),
+                    timeout=CONNECTION_TIMEOUT,
                     headers=headers,
                 ) as resp:
-                    # update status to connected once we reach this point
+                    if resp.status_code == 404:
+                        raise InvalidAPIVersion
+                    if resp.status_code == 403:
+                        raise Unauthorized
+                    resp.raise_for_status()
                     self._status = EventStreamStatus.CONNECTED
                     if connect_attempts == 1:
                         self.emit(EventType.CONNECTED)
@@ -199,24 +203,11 @@ class EventStream:
                         self.emit(EventType.RECONNECTED)
                     connect_attempts = 1  # reset on successful connect
                     self._logger.debug("Connected to EventStream")
-                    # read over incoming messages line by line
-                    async for line in resp.content:
-                        # process the message
-                        self.__parse_message(line)
-            except (ClientError, asyncio.TimeoutError) as err:
-                # pass expected connection errors because we will auto retry
-                status = getattr(err, "status", None)
-                if status == 404:
-                    raise InvalidAPIVersion from err
-                if status == 403:
-                    raise Unauthorized from err
-                if status:
-                    # for debugging purpose only
-                    self._logger.debug(err)
-            except Exception as err:
-                # for debugging purpose only
-                self._logger.exception(err)
-                raise err
+                    await self.__read_stream(resp)
+            except (httpx.HTTPError, TimeoutError) as err:
+                self._logger.debug("Error reading EventStream: %s", err)
+            finally:
+                self._status = EventStreamStatus.DISCONNECTED
 
             # if we reach this point, the connection was lost
             self.emit(EventType.DISCONNECTED)
@@ -237,6 +228,17 @@ class EventStream:
             self._status = EventStreamStatus.CONNECTING
             await asyncio.sleep(reconnect_wait)
 
+    async def __read_stream(self, response: httpx.Response) -> None:
+        """Keep the heartbeat scoped to the negotiated stream, including on reconnect."""
+        keepalive = asyncio.create_task(self.__keepalive(response.http_version))
+        keepalive.add_done_callback(self.__task_done)
+        try:
+            async for line in response.aiter_lines():
+                self.__parse_message(line)
+        finally:
+            keepalive.cancel()
+            await asyncio.gather(keepalive, return_exceptions=True)
+
     async def __event_processor(self) -> None:
         """Process incoming Hue events on the Queue and distribute those."""
         while True:
@@ -246,17 +248,17 @@ class EventStream:
             for item in event["data"]:
                 self.emit(EventType(event["type"]), item)
 
-    def __parse_message(self, msg: bytes) -> None:
+    def __parse_message(self, msg: str) -> None:
         """Parse a plain message string as received from EventStream."""
         try:
-            line = msg.decode().strip()
+            line = msg.strip()
             if not line or ":" not in line:
                 return
             key, value = line.split(":", 1)
             if not key:
                 return
             if key == "id":
-                self._last_event_id = value
+                self._last_event_id = value.removeprefix(" ")
                 return
             if key == "data":
                 # events is array with multiple events
@@ -274,43 +276,40 @@ class EventStream:
                 "Unable to parse Event message: %s", line, exc_info=exc
             )
 
-    async def __keepalive_workaround(self) -> NoReturn:
-        """Send keepalive command to bridge, abusing geofence client."""
-        # Oh yeah, this is a major hack and hopefully it will only be temporary ;-)
-        # Signify forgot to implement some sort of periodic keep alive message on the EventBus
-        # so we have no way to determine if the connection is still alive.
-        # To workaround this, we create a geofence client (with status not at home)
-        # on the bridge for aiohue which will have its name updated every minute
-        # this will result in an event on the eventstream and thus a way to figure out
-        # if its still alive. It's not very pretty but at least it works.
-        # Now let's contact Signify if this can be solved.
-        # Update 2022-12-12: Still no solution and apparently no real need for signify to fix this
-        # https://developers.meethue.com/forum/t/several-issues-and-questions-about-the-v2-api/6586/35
-        prefix = "aiohue_"
-
+    async def __keepalive(self, http_version: str) -> None:
+        """Keep the stream's connection active so a read timeout detects a dead bridge."""
         while True:
             await asyncio.sleep(KEEPALIVE_INTERVAL)
-
+            if not self.connected:
+                return
             try:
-                for client in self._bridge.sensors.geofence_client.items:
-                    if client.name.startswith(prefix):
-                        hass_client = client
-                        break
+                if http_version == "HTTP/2":
+                    # HTTPX has no PING API. A GET uses the same multiplexed socket.
+                    async with (
+                        asyncio.timeout(CONNECTION_TIMEOUT - KEEPALIVE_INTERVAL),
+                        self._bridge.create_request(
+                            "get", "clip/v2/resource/bridge"
+                        ) as resp,
+                    ):
+                        await resp.aread()
+                        resp.raise_for_status()
                 else:
-                    await self._bridge.sensors.geofence_client.create(
-                        GeofenceClientPost(name=prefix, is_at_home=False)
-                    )
-                    continue
+                    await self.__geofence_keepalive()
+            except (httpx.HTTPError, ClientError, TimeoutError, AiohueException) as err:
+                self._logger.debug("Error while sending keepalive: %s", err)
 
-                # simply updating the name of the geofence client will result in an event message
-                # the eventstream timeout will detect if our keepalive message was not received
-                random_str = "".join(
-                    (random.choice(string.ascii_lowercase)) for x in range(10)
+    async def __geofence_keepalive(self) -> None:
+        """Trigger an event on HTTP/1.1, where SSE has a dedicated socket."""
+        prefix = "aiohue_"
+        geofence = self._bridge.sensors.geofence_client
+        for client in geofence.items:
+            if client.name.startswith(prefix):
+                suffix = "".join(
+                    random.choice(string.ascii_lowercase) for _ in range(10)
                 )
-                await self._bridge.sensors.geofence_client.update(
-                    hass_client.id,
-                    GeofenceClientPut(name=f"{prefix}{random_str}", is_at_home=False),
+                await geofence.update(
+                    client.id,
+                    GeofenceClientPut(name=f"{prefix}{suffix}", is_at_home=False),
                 )
-            except (ClientError, asyncio.TimeoutError, AiohueException) as err:
-                # might happen on connection error, we don't want the retry logic to bail out
-                self._logger.debug("Error while sending keepalive: %s", str(err))
+                return
+        await geofence.create(GeofenceClientPost(name=prefix, is_at_home=False))
