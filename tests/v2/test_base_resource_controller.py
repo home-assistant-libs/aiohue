@@ -4,9 +4,12 @@ from dataclasses import dataclass
 from unittest.mock import Mock
 from uuid import uuid4
 
+import pytest
+
 from aiohue import HueBridgeV2
 from aiohue.v2 import EventType
 from aiohue.v2.controllers.base import BaseResourcesController
+from aiohue.v2.controllers.sensors import BellButtonController, ButtonController
 from aiohue.v2.models.resource import ResourceTypes
 
 
@@ -135,3 +138,37 @@ async def test_reconnect_removes_deleted_resources():
     callback.assert_called_once_with(
         EventType.RESOURCE_DELETED, MockData(id=deleted_id)
     )
+
+
+@pytest.mark.parametrize(
+    "controller_cls",
+    [
+        pytest.param(ButtonController, id="button"),
+        pytest.param(BellButtonController, id="bell_button"),
+    ],
+)
+async def test_reconnect_does_not_report_missed_press(controller_cls):
+    """Test a press during an outage is not reported when the full state is resynced."""
+    bridge = HueBridgeV2("127.0.0.1", "fake")
+    controller = controller_cls(bridge)
+    resource_id = str(uuid4())
+    device_id = str(uuid4())
+
+    def resource(pressed_at: str) -> dict:
+        return {
+            "id": resource_id,
+            "type": controller.item_type.value,
+            "owner": {"rid": device_id, "rtype": "device"},
+            "metadata": {"control_id": 1},
+            "button": {
+                "button_report": {"event": "short_release", "updated": pressed_at}
+            },
+        }
+
+    await controller.initialize([resource("2026-01-01T00:00:00.000Z")])
+    callback = Mock(return_value=None)
+    controller.subscribe(callback)
+
+    await controller.initialize([resource("2026-01-01T00:05:00.000Z")])
+
+    callback.assert_not_called()

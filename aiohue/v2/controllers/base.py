@@ -284,6 +284,7 @@ class BaseResourcesController(Generic[CLIPResource]):
                 # work out if the item changed in the regular event logic
                 # ignore stateless (button) resources to prevent false positive state events
                 if item["type"] in (
+                    ResourceTypes.BELL_BUTTON.value,
                     ResourceTypes.BUTTON.value,
                     ResourceTypes.RELATIVE_ROTARY.value,
                 ):
