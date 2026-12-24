@@ -1,6 +1,6 @@
 name-template: "$RESOLVED_VERSION"
 tag-template: "$RESOLVED_VERSION"
-change-template: "- #$NUMBER - $TITLE (@$AUTHOR)"
+change-template: "- $CHANGE_REFERENCE - $CHANGE_TITLE ($CHANGE_AUTHORS)"
 categories:
   - title: "⚠ Breaking Changes"
     labels:
