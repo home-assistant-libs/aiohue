@@ -170,6 +170,7 @@ class EventStream:
 
         https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation
         """
+        # pylint: disable=too-many-branches
         self._status = EventStreamStatus.CONNECTING
         connect_attempts = 0
         headers = {
@@ -191,18 +192,24 @@ class EventStream:
                     timeout=ClientTimeout(total=0, sock_read=CONNECTION_TIMEOUT),
                     headers=headers,
                 ) as resp:
-                    # update status to connected once we reach this point
-                    self._status = EventStreamStatus.CONNECTED
-                    if connect_attempts == 1:
-                        self.emit(EventType.CONNECTED)
+                    if not resp.ok:
+                        # a busy or booting bridge answers without opening a stream
+                        self._logger.debug(
+                            "EventStream request failed with status %s", resp.status
+                        )
                     else:
-                        self.emit(EventType.RECONNECTED)
-                    connect_attempts = 1  # reset on successful connect
-                    self._logger.debug("Connected to EventStream")
-                    # read over incoming messages line by line
-                    async for line in resp.content:
-                        # process the message
-                        self.__parse_message(line)
+                        # update status to connected once we reach this point
+                        self._status = EventStreamStatus.CONNECTED
+                        if connect_attempts == 1:
+                            self.emit(EventType.CONNECTED)
+                        else:
+                            self.emit(EventType.RECONNECTED)
+                        connect_attempts = 1  # reset on successful connect
+                        self._logger.debug("Connected to EventStream")
+                        # read over incoming messages line by line
+                        async for line in resp.content:
+                            # process the message
+                            self.__parse_message(line)
             except (ClientError, asyncio.TimeoutError) as err:
                 # pass expected connection errors because we will auto retry
                 status = getattr(err, "status", None)
