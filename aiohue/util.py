@@ -88,6 +88,7 @@ def update_dataclass(cur_obj: dataclass, new_vals: dict) -> set[str]:
     Returns: Set with changed keys.
     """
     changed_keys = set()
+    previous: dict[str, Any] = {}
     for f in fields(cur_obj):
         cur_val = getattr(cur_obj, f.name, None)
         new_val = new_vals.get(f.name)
@@ -101,8 +102,14 @@ def update_dataclass(cur_obj: dataclass, new_vals: dict) -> set[str]:
         new_val = _parse_value(f.name, new_val, f.type, cur_val)
         if cur_val == new_val:
             continue
+        previous[f.name] = cur_val
         setattr(cur_obj, f.name, new_val)
-        changed_keys.add(f.name)
+    # setattr bypasses the corrections/validation a model does at creation
+    if previous and (post_init := getattr(cur_obj, "__post_init__", None)):
+        post_init()
+    changed_keys.update(
+        key for key, value in previous.items() if getattr(cur_obj, key) != value
+    )
     return changed_keys
 
 

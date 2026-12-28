@@ -7,7 +7,8 @@ import aiohttp
 import pytest
 
 from aiohue.errors import LinkButtonNotPressed
-from aiohue.util import create_app_key
+from aiohue.util import create_app_key, dataclass_from_dict, update_dataclass
+from aiohue.v2.models.feature import ColorTemperatureFeature
 
 
 def mock_session(responses: dict[str, list | Exception]) -> Mock:
@@ -78,3 +79,52 @@ async def test_create_app_key_http_fallback() -> None:
     )
 
     assert await create_app_key("1.2.3.4", "test", session) == "app-key"
+
+
+@pytest.mark.parametrize(
+    ("mirek_schema", "expected_minimum", "expected_maximum", "expected_keys"),
+    [
+        pytest.param(
+            {"mirek_minimum": 153, "mirek_maximum": 65535},
+            153,
+            500,
+            set(),
+            id="invalid_maximum",
+        ),
+        pytest.param(
+            {"mirek_minimum": 0, "mirek_maximum": 500},
+            153,
+            500,
+            set(),
+            id="invalid_minimum",
+        ),
+        pytest.param(
+            {"mirek_minimum": 153, "mirek_maximum": 454},
+            153,
+            454,
+            {"mirek_schema.mirek_maximum"},
+            id="valid_change",
+        ),
+    ],
+)
+def test_update_dataclass_mirek_schema(
+    mirek_schema: dict[str, int],
+    expected_minimum: int,
+    expected_maximum: int,
+    expected_keys: set[str],
+) -> None:
+    """Test an update corrects invalid values and only reports real changes."""
+    color_temperature = dataclass_from_dict(
+        ColorTemperatureFeature,
+        {
+            "mirek": None,
+            "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500},
+            "mirek_valid": False,
+        },
+    )
+
+    changed_keys = update_dataclass(color_temperature, {"mirek_schema": mirek_schema})
+
+    assert color_temperature.mirek_schema.mirek_minimum == expected_minimum
+    assert color_temperature.mirek_schema.mirek_maximum == expected_maximum
+    assert changed_keys == expected_keys
