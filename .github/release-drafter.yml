@@ -3,23 +3,29 @@ tag-template: "$RESOLVED_VERSION"
 change-template: "- $CHANGE_REFERENCE - $CHANGE_TITLE (@$CHANGE_AUTHOR)"
 categories:
   - title: "⚠ Breaking Changes"
-    labels:
-      - "breaking-change"
+    when:
+      labels:
+        - "breaking-change"
   - title: "⬆️ Dependencies and CI"
     collapse-after: 1
-    labels:
-      - "dependencies"
-      - "ci"
+    when:
+      labels:
+        - "dependencies"
+        - "ci"
+  - type: "version-resolver"
+    semver-increment: "major"
+    when:
+      labels:
+        - "breaking-change"
+  - type: "version-resolver"
+    semver-increment: "minor"
+    when:
+      labels:
+        - "new-feature"
+        - "enhancement"
+  - type: "version-resolver"
+    semver-increment: "patch"
 template: |
   ## What’s Changed
 
   $CHANGES
-version-resolver:
-  major:
-    labels:
-      - "breaking-change"
-  minor:
-    labels:
-      - "new-feature"
-      - "enhancement"
-  default: patch
